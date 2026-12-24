@@ -7,6 +7,8 @@ fake answers 401, which makes the notifier exit, so no test needs to stop it.
 import json
 import logging
 import threading
+from datetime import datetime
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -16,6 +18,7 @@ import spectrax_notifier
 API_KEY = "sx_secret-api-key"
 BOT_TOKEN = "123456:secret-bot-token"
 KEEPALIVE = ": keepalive\n\n"
+JPEG = b"\xff\xd8\xff\xe0" + bytes(range(256)) + b"\r\n--\r\n\n\r\xff\xd9\r\n"
 
 
 def event(id_, type_="detection.started", ts="2026-12-24T10:00:00+00:00", stream="uuid-1", **data):
@@ -43,6 +46,8 @@ class Fakes:
         self.telegram_replies = []  # (status, body) for the next sendMessage calls
         self.chat_reply = (200, {"ok": True})
         self.telegram_requests = []  # (path, payload)
+        self.snapshot = (200, JPEG)  # or Hang
+        self.snapshot_requests = []  # (path, headers)
         self.release = threading.Event()
 
     @property
@@ -51,8 +56,39 @@ class Fakes:
         return [p["text"] for path, p in self.telegram_requests if path.endswith("/sendMessage")]
 
     @property
+    def attempts(self):
+        """(method, text) of every message attempt, with or without a picture."""
+        return [
+            (path.rsplit("/", 1)[1], p.get("text") or p.get("caption"))
+            for path, p in self.telegram_requests
+            if not path.endswith("/getChat")
+        ]
+
+    @property
+    def methods(self):
+        return [method for method, _ in self.attempts]
+
+    @property
     def resumed_from(self):
         return [headers.get("Last-Event-ID") for headers in self.stream_requests]
+
+
+def parse_multipart(content_type, body):
+    """Decode a form with the standard library's MIME parser."""
+    message = BytesParser().parsebytes(f"Content-Type: {content_type}\r\n\r\n".encode() + body)
+    assert message.is_multipart()
+    assert not message.defects
+    form = {}
+    for part in message.get_payload():
+        assert part.get_content_disposition() == "form-data"
+        name = part.get_param("name", header="Content-Disposition")
+        value = part.get_payload(decode=True)
+        if part.get_filename():
+            assert part.get_content_type() == "image/jpeg"
+            form[name] = value
+        else:
+            form[name] = value.decode()
+    return form
 
 
 def make_handler(fakes):
@@ -63,13 +99,25 @@ def make_handler(fakes):
             pass
 
         def reply(self, status, body):
-            raw = body.encode() if isinstance(body, str) else json.dumps(body).encode()
+            if isinstance(body, dict):
+                body = json.dumps(body)
+            raw = body.encode() if isinstance(body, str) else body
             self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/elsewhere.jpg")
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
         def do_GET(self):
+            if self.path.endswith(".jpg"):
+                fakes.snapshot_requests.append((self.path, self.headers))
+                if fakes.snapshot is Hang:
+                    self.close_connection = True
+                    return fakes.release.wait(5)
+                if self.path == "/elsewhere.jpg":
+                    return self.reply(200, "<html>Login</html>")
+                return self.reply(*fakes.snapshot)
             assert self.path == "/api/v1/events/stream"
             fakes.stream_requests.append(self.headers)
             script = fakes.connections.pop(0) if fakes.connections else 401
@@ -88,7 +136,12 @@ def make_handler(fakes):
             return None  # closed without the final chunk, like a killed server
 
         def do_POST(self):
-            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            content_type = self.headers["Content-Type"]
+            if content_type == "application/json":
+                payload = json.loads(body)
+            else:
+                payload = parse_multipart(content_type, body)
             fakes.telegram_requests.append((self.path, payload))
             if self.path.endswith("/getChat"):
                 return self.reply(*fakes.chat_reply)
@@ -135,6 +188,7 @@ def environment(monkeypatch, server, state, sleeps):
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100200")
     monkeypatch.setenv("NOTIFIER_STATE_FILE", str(state))
     monkeypatch.delenv("NOTIFIER_COOLDOWN_SECONDS", raising=False)
+    monkeypatch.delenv("NOTIFIER_SEND_PHOTOS", raising=False)
     # Most tests are not about the grace period; those that are call use_default_grace().
     monkeypatch.setenv("NOTIFIER_OFFLINE_GRACE_SECONDS", "0")
 
@@ -347,6 +401,164 @@ def test_waiting_for_telegram_does_not_use_up_the_grace_period(fakes):
     assert [t.split(":")[0] for t in fakes.texts] == ["Garden", "Garden"]
 
 
+# --- pictures -------------------------------------------------------------
+
+
+@pytest.fixture
+def now(monkeypatch):
+    """Freeze the wall clock 1 s after the default event time, which makes events fresh.
+
+    In every other test the events are old, so they are sent as text.
+    """
+
+    def set_age(seconds):
+        happened = datetime.fromisoformat("2026-12-24T10:00:00+00:00").timestamp()
+        monkeypatch.setattr(spectrax_notifier.time, "time", lambda: happened + seconds)
+
+    set_age(1)
+    return set_age
+
+
+@pytest.mark.usefixtures("now")
+def test_fresh_detection_is_sent_once_as_a_picture_with_the_text_as_caption(fakes, state):
+    fakes.connections = [[event(1, stream_name="Dör")]]
+    run()
+    assert fakes.methods == ["sendPhoto"]
+    path, form = fakes.telegram_requests[-1]
+    assert path == f"/bot{BOT_TOKEN}/sendPhoto"
+    assert set(form) == {"chat_id", "caption", "photo"}  # no parse_mode
+    assert form["chat_id"] == "-100200"
+    assert form["caption"].startswith("Dör: person detected at 2026-12-24 ")
+    assert form["photo"] == JPEG
+    ((path, headers),) = fakes.snapshot_requests
+    assert path == "/api/v1/streams/uuid-1/snapshot.jpg"
+    assert headers["Authorization"] == f"Bearer {API_KEY}"
+    assert saved_id(state) == 1
+
+
+@pytest.mark.usefixtures("now")
+def test_snapshot_is_fetched_after_spectrax_had_time_to_store_the_frame(fakes, monkeypatch):
+    fakes.snapshot = (200, b"\xff\xd8\xffframe before the detection")
+
+    def sleep(_):
+        fakes.snapshot = (200, JPEG)
+
+    monkeypatch.setattr(spectrax_notifier.time, "sleep", sleep)
+    fakes.connections = [[event(1)]]
+    run()
+    assert fakes.telegram_requests[-1][1]["photo"] == JPEG
+
+
+@pytest.mark.usefixtures("now")
+def test_no_snapshot_is_fetched_for_offline_or_cooled_down_events(fakes):
+    fakes.connections = [[event(1), event(2, "detection.updated"), offline(3)]]
+    run()
+    assert fakes.methods == ["sendPhoto", "sendMessage"]
+    assert len(fakes.snapshot_requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("age", "method"), [(3, "sendPhoto"), (4, "sendMessage"), (-4, "sendMessage")]
+)
+def test_only_a_fresh_event_gets_a_picture(fakes, now, age, method):
+    now(age)
+    fakes.connections = [[event(1)]]
+    run()
+    assert fakes.methods == [method]
+    assert len(fakes.snapshot_requests) == (method == "sendPhoto")
+
+
+@pytest.mark.usefixtures("now")
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        (404, {"error": {"code": "not_found", "message": "x"}}),
+        (401, {}),
+        (500, {}),
+        (302, ""),
+        (200, b""),
+        (200, "<html>not a picture</html>"),
+        (200, JPEG + bytes(10_000_000)),
+        Hang,
+    ],
+    ids=["404", "401", "500", "redirect", "empty", "not-jpeg", "oversized", "timeout"],
+)
+def test_without_a_usable_snapshot_the_text_is_sent_once(fakes, state, monkeypatch, snapshot):
+    monkeypatch.setattr(spectrax_notifier, "SNAPSHOT_TIMEOUT", 0.2, raising=False)
+    fakes.snapshot = snapshot
+    fakes.connections = [[event(1)]]
+    run()
+    assert fakes.methods == ["sendMessage"]
+    assert ": person detected at" in fakes.texts[0]
+    assert [path for path, _ in fakes.snapshot_requests].count(
+        "/api/v1/streams/uuid-1/snapshot.jpg"
+    ) == 1  # no retries
+    assert all(h["Authorization"] is None for _, h in fakes.snapshot_requests[1:])  # redirected
+    assert saved_id(state) == 1
+
+
+@pytest.mark.usefixtures("now")
+@pytest.mark.parametrize("status", [400, 413])
+def test_rejected_picture_is_replaced_by_the_text(fakes, status):
+    fakes.telegram_replies = [(status, {"description": "Bad Request: IMAGE_PROCESS_FAILED"})]
+    fakes.connections = [[event(1), event(2, "detection.updated")]]
+    run()
+    assert fakes.methods == ["sendPhoto", "sendMessage"]  # and the cooldown has started
+    assert fakes.attempts[0][1] == fakes.attempts[1][1]
+
+
+@pytest.mark.usefixtures("now")
+def test_transient_errors_retry_the_same_picture_without_a_text(fakes, sleeps):
+    fakes.telegram_replies = [(429, {"parameters": {"retry_after": 37}}), (502, "")]
+    fakes.connections = [[event(1)]]
+    run()
+    assert fakes.methods == ["sendPhoto"] * 3
+    assert {form["photo"] for _, form in fakes.telegram_requests[1:]} == {JPEG}
+    assert 37 in sleeps
+    assert len(fakes.snapshot_requests) == 1
+
+
+@pytest.mark.usefixtures("now")
+def test_text_too_long_for_a_caption_is_sent_without_a_picture(fakes):
+    fakes.connections = [[event(1, stream_name="x" * 1024)]]
+    run()
+    assert fakes.methods == ["sendMessage"]
+
+
+@pytest.mark.usefixtures("now")
+@pytest.mark.parametrize(
+    ("value", "method"),
+    [("0", "sendMessage"), ("False", "sendMessage"), ("1", "sendPhoto"), ("", "sendPhoto")],
+)
+def test_pictures_can_be_turned_off(fakes, monkeypatch, value, method):
+    monkeypatch.setenv("NOTIFIER_SEND_PHOTOS", value)
+    fakes.connections = [[event(1)]]
+    run()
+    assert fakes.methods == [method]
+    assert len(fakes.snapshot_requests) == (method == "sendPhoto")
+
+
+@pytest.mark.usefixtures("now")
+def test_picture_failures_do_not_log_secrets_or_the_picture(fakes, caplog, capfd, monkeypatch):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("NOTIFIER_COOLDOWN_SECONDS", "0")
+    fakes.telegram_replies = [(429, {}), (500, {}), (400, {}), (400, {})]
+    fakes.connections = [[event(1), event(2)]]
+    messages = [run()]
+    for snapshot in [(404, {}), (302, ""), (200, "PRIVATE")]:
+        fakes.snapshot = snapshot
+        fakes.connections = [[event(3)]]
+        messages.append(run())
+    fakes.snapshot = (200, JPEG)
+    fakes.telegram_replies = [(401, {})]
+    fakes.connections = [[event(4)]]
+    messages.append(run())
+    output = "".join([caplog.text, *capfd.readouterr(), *messages])
+    assert "without a picture" in output
+    for private in (API_KEY, BOT_TOKEN, "secret", "PRIVATE", "xff"):
+        assert private not in output
+
+
 # --- position and reconnecting --------------------------------------------
 
 
@@ -502,6 +714,7 @@ def test_missing_variables_are_all_named(monkeypatch):
         ("NOTIFIER_COOLDOWN_SECONDS", "-1"),
         ("NOTIFIER_COOLDOWN_SECONDS", "nan"),
         ("NOTIFIER_OFFLINE_GRACE_SECONDS", "-1"),
+        ("NOTIFIER_SEND_PHOTOS", "nope"),
     ],
 )
 def test_invalid_values_exit_naming_the_variable(monkeypatch, name, value):
