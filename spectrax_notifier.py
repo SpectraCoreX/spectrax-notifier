@@ -1,5 +1,7 @@
 """Sends a Telegram message when SpectraX detects something or a camera goes offline.
 
+Detection messages carry a picture from the camera when one is available in time.
+
 Delivery is at least once: the position in the event stream is saved only after an
 event is handled, so a crash can repeat a message but not lose one.
 """
@@ -16,11 +18,21 @@ from http.client import HTTPException
 from pathlib import Path
 from time import monotonic
 from urllib.error import HTTPError
+from urllib.parse import quote
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 READ_TIMEOUT = 45.0  # SpectraX sends a keepalive every 15 s; allow two to go missing
 TELEGRAM_TIMEOUT = 30.0
 MAX_BACKOFF = 60
+# SpectraX publishes a detection just before it makes that frame the snapshot, so fetching at
+# once can return the previous frame. Only a few instructions separate the two, so 0.1 s is
+# plenty, and it is shorter than the 0.125 s until the next frame at the usual 8 per second.
+SNAPSHOT_DELAY = 0.1
+SNAPSHOT_TIMEOUT = 2.0  # for connecting and for each read
+SNAPSHOT_MAX_AGE = 3.0  # the snapshot is live: for an older event it would show something else
+MAX_PHOTO_BYTES = 10_000_000  # Telegram's limits
+MAX_CAPTION = 1024
 DEFAULT_COOLDOWN = 300.0
 DEFAULT_OFFLINE_GRACE = 30.0
 TELEGRAM_API = "https://api.telegram.org"
@@ -37,6 +49,7 @@ class Config:
     state_file: Path
     cooldown: float
     offline_grace: float
+    send_photos: bool
 
 
 class MessageRejected(Exception):
@@ -51,6 +64,14 @@ def _seconds(name: str, default: float) -> float:
     if not value >= 0:  # also catches nan
         raise SystemExit(f"{name} must be a number, 0 or more")
     return value
+
+
+def _switch(name: str) -> bool:
+    """An on/off variable that is on unless turned off."""
+    value = os.environ.get(name, "").strip().lower() or "1"
+    if value not in ("0", "1", "false", "true"):
+        raise SystemExit(f"{name} must be 1 or 0")
+    return value in ("1", "true")
 
 
 def load_config() -> Config:
@@ -79,6 +100,7 @@ def load_config() -> Config:
         state_file=Path(values["NOTIFIER_STATE_FILE"]).expanduser(),
         cooldown=_seconds("NOTIFIER_COOLDOWN_SECONDS", DEFAULT_COOLDOWN),
         offline_grace=_seconds("NOTIFIER_OFFLINE_GRACE_SECONDS", DEFAULT_OFFLINE_GRACE),
+        send_photos=_switch("NOTIFIER_SEND_PHOTOS"),
     )
 
 
@@ -120,12 +142,31 @@ def save_state(path: Path, last_id: int, pending: dict[str, str]) -> None:
 # --- Telegram -------------------------------------------------------------
 
 
-def call_telegram(config: Config, method: str, **payload: str) -> None:
+def _multipart(fields: dict[str, str], photo: bytes) -> tuple[str, bytes]:
+    """Return the content type and body of a form that uploads ``photo``."""
+    boundary = uuid4().hex
+    parts = [
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'
+        for name, value in fields.items()
+    ]
+    parts.append(
+        f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; filename="photo.jpg"\r\n'
+        "Content-Type: image/jpeg\r\n\r\n"
+    )
+    body = "".join(parts).encode() + photo + f"\r\n--{boundary}--\r\n".encode()
+    return f"multipart/form-data; boundary={boundary}", body
+
+
+def call_telegram(config: Config, method: str, photo: bytes | None = None, **payload: str) -> None:
     """Call a Bot API method, retrying until Telegram accepts or permanently rejects it."""
+    if photo:
+        content_type, data = _multipart(payload, photo)
+    else:
+        content_type, data = "application/json", json.dumps(payload).encode()
     request = Request(
         f"{TELEGRAM_API}/bot{config.bot_token}/{method}",
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json"},
+        data=data,
+        headers={"Content-Type": content_type},
     )
     for delay in backoff():
         try:
@@ -158,13 +199,33 @@ def _error_body(error: HTTPError) -> dict:
 # --- SpectraX -------------------------------------------------------------
 
 
-def stream_events(config: Config, last_id: int | None) -> Iterator[dict | None]:
-    """Yield events after ``last_id`` (only new ones if None), and None for each keepalive."""
-    request = Request(
-        f"{config.spectrax_url}/api/v1/events/stream", headers={"Accept": "text/event-stream"}
-    )
+def _spectrax_request(config: Config, path: str) -> Request:
+    request = Request(f"{config.spectrax_url}/api/v1{path}")
     # "Unredirected" keeps the key from following a redirect to another host.
     request.add_unredirected_header("Authorization", f"Bearer {config.api_key}")
+    return request
+
+
+def fetch_snapshot(config: Config, stream_id: str) -> bytes | None:
+    """Return the camera's current picture, or None if there is no usable one."""
+    time.sleep(SNAPSHOT_DELAY)
+    request = _spectrax_request(config, f"/streams/{quote(stream_id, safe='')}/snapshot.jpg")
+    try:
+        with urlopen(request, timeout=SNAPSHOT_TIMEOUT) as response:
+            photo = response.read(MAX_PHOTO_BYTES + 1)
+    except (OSError, HTTPException) as e:
+        log.warning("Sending without a picture: %s", str(e) or type(e).__name__)
+        return None
+    if len(photo) > MAX_PHOTO_BYTES or not photo.startswith(b"\xff\xd8\xff"):
+        log.warning("Sending without a picture: SpectraX returned no JPEG or one over 10 MB")
+        return None
+    return photo
+
+
+def stream_events(config: Config, last_id: int | None) -> Iterator[dict | None]:
+    """Yield events after ``last_id`` (only new ones if None), and None for each keepalive."""
+    request = _spectrax_request(config, "/events/stream")
+    request.add_header("Accept", "text/event-stream")
     if last_id is not None:
         request.add_header("Last-Event-ID", str(last_id))
     with urlopen(request, timeout=READ_TIMEOUT) as response:
@@ -202,11 +263,16 @@ class Notifier:
     def save(self) -> None:
         save_state(self.config.state_file, self.last_id, self.pending)
 
-    def send(self, text: str) -> bool:
-        """Send a message; False if Telegram refused it for good."""
+    def send(self, text: str, photo: bytes | None = None) -> bool:
+        """Send a message; False if Telegram refused it for good, even without the photo."""
+        method, text_field = ("sendPhoto", "caption") if photo else ("sendMessage", "text")
+        payload = {"chat_id": self.config.chat_id, text_field: text}
         try:
-            call_telegram(self.config, "sendMessage", chat_id=self.config.chat_id, text=text)
+            call_telegram(self.config, method, photo, **payload)
         except MessageRejected as e:
+            if photo:
+                log.warning("Sending without a picture, Telegram rejected it: %s", e)
+                return self.send(text)
             log.error("Skipping message %r, Telegram rejected it: %s", text, e)
             return False
         log.info("Sent: %s", text)
@@ -233,7 +299,12 @@ class Notifier:
                 return
         objects = event["data"].get("objects") or []
         classes = ", ".join(dict.fromkeys(o.get("class", "object") for o in objects))
-        if self.send(f"{camera}: {classes or 'object'} detected at {_local_time(event['ts'])}"):
+        text = f"{camera}: {classes or 'object'} detected at {_local_time(event['ts'])}"
+        fresh = abs(time.time() - happened.timestamp()) <= SNAPSHOT_MAX_AGE
+        photo = None
+        if self.config.send_photos and fresh and len(text) <= MAX_CAPTION:
+            photo = fetch_snapshot(self.config, event["stream_id"])
+        if self.send(text, photo):
             self.last_sent = {**self.last_sent, event["stream_id"]: happened}
 
     def drop_pending(self, camera: str) -> None:

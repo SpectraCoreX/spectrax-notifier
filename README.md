@@ -7,6 +7,8 @@ Messages look like this:
     front_door: person detected at 2026-12-24 18:03:11
     front_door: camera offline since 2026-12-24 18:20:45
 
+Detection messages include a picture from the camera with the detected objects marked. **These pictures are uploaded to Telegram's servers.** Set `NOTIFIER_SEND_PHOTOS=0` to send text only.
+
 ## Setup
 
 Install it in its own environment:
@@ -58,6 +60,7 @@ It checks the bot token and chat when it starts, then runs until you stop it wit
 | `NOTIFIER_STATE_FILE` | File holding the ID of the last handled event and any offline alerts still waiting |
 | `NOTIFIER_COOLDOWN_SECONDS` | Optional, default 300. Minimum gap between detection messages from one camera; 0 sends them all |
 | `NOTIFIER_OFFLINE_GRACE_SECONDS` | Optional, default 30. How long a camera must stay offline before a message is sent |
+| `NOTIFIER_SEND_PHOTOS` | Optional, default 1. Set to 0 to send detections without a picture, so that no camera image goes to Telegram |
 
 SpectraX serves plain HTTP. If the notifier runs on another machine, the API key crosses the network unencrypted.
 
@@ -66,6 +69,8 @@ SpectraX serves plain HTTP. If the notifier runs on another machine, the API key
 On the first run there is no saved position, so only events that happen from then on are sent. After that the notifier resumes where it stopped and sends what it missed, as far back as SpectraX keeps events (30 days by default). Each message shows when the event happened. If the notifier is stopped at the wrong moment, a message can arrive twice.
 
 SpectraX reports a detection every 5 seconds while something is in view, which is why detections have a cooldown.
+
+The picture is the camera's current frame, fetched about 0.1 seconds after the detection is reported. It can differ slightly from the frame that triggered the message, and may miss something that moves very fast. The message is sent as text only if the detection is more than 3 seconds old, if SpectraX does not return a picture within a few seconds, or if Telegram refuses it. Pictures are never saved to disk or logged by the notifier.
 
 SpectraX also reports a camera as offline after a single failed read. The notifier waits for the grace period and sends nothing if the camera comes back. It checks when SpectraX sends something, at least every 15 seconds, so an alert can come up to 15 seconds after the grace period ends. A waiting alert survives a restart of the notifier.
 
