@@ -55,8 +55,9 @@ It checks the bot token and chat when it starts, then runs until you stop it wit
 | `SPECTRAX_API_KEY` | Read-scope API key |
 | `TELEGRAM_BOT_TOKEN` | Token from BotFather |
 | `TELEGRAM_CHAT_ID` | Chat that receives the messages |
-| `NOTIFIER_STATE_FILE` | File holding the ID of the last handled event |
+| `NOTIFIER_STATE_FILE` | File holding the ID of the last handled event and any offline alerts still waiting |
 | `NOTIFIER_COOLDOWN_SECONDS` | Optional, default 300. Minimum gap between detection messages from one camera; 0 sends them all |
+| `NOTIFIER_OFFLINE_GRACE_SECONDS` | Optional, default 30. How long a camera must stay offline before a message is sent |
 
 SpectraX serves plain HTTP. If the notifier runs on another machine, the API key crosses the network unencrypted.
 
@@ -64,7 +65,16 @@ SpectraX serves plain HTTP. If the notifier runs on another machine, the API key
 
 On the first run there is no saved position, so only events that happen from then on are sent. After that the notifier resumes where it stopped and sends what it missed, as far back as SpectraX keeps events (30 days by default). Each message shows when the event happened. If the notifier is stopped at the wrong moment, a message can arrive twice.
 
-SpectraX reports a detection every 5 seconds while something is in view, which is why detections have a cooldown. Offline messages ignore it. Stopping SpectraX also reports every camera as offline. A camera that has not connected since SpectraX started produces no offline message, because SpectraX only reports a change.
+SpectraX reports a detection every 5 seconds while something is in view, which is why detections have a cooldown.
+
+SpectraX also reports a camera as offline after a single failed read. The notifier waits for the grace period and sends nothing if the camera comes back. It checks when SpectraX sends something, at least every 15 seconds, so an alert can come up to 15 seconds after the grace period ends. A waiting alert survives a restart of the notifier.
+
+Some outages produce no message:
+
+- SpectraX itself stopping or crashing. Its shutdown looks the same as every camera going offline, so alerts wait while the notifier is disconnected, and the grace period starts again after it reconnects. Cameras that do not come back are reported then.
+- A camera that was already unreachable when SpectraX started. SpectraX only reports a change.
+
+SpectraX names a camera after the last part of its path. Two cameras with paths `front/cam` and `back/cam` are both called `cam`: their messages look the same, and one coming online cancels a waiting offline alert for the other.
 
 If SpectraX or Telegram is unreachable, the notifier retries, waiting up to 60 seconds between attempts, or as long as Telegram asks. A message Telegram refuses is logged and skipped. The notifier exits with an error if SpectraX rejects the API key or Telegram rejects the token, or if the chat is unknown at startup.
 

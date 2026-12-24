@@ -135,6 +135,8 @@ def environment(monkeypatch, server, state, sleeps):
     monkeypatch.setenv("TELEGRAM_CHAT_ID", "-100200")
     monkeypatch.setenv("NOTIFIER_STATE_FILE", str(state))
     monkeypatch.delenv("NOTIFIER_COOLDOWN_SECONDS", raising=False)
+    # Most tests are not about the grace period; those that are call use_default_grace().
+    monkeypatch.setenv("NOTIFIER_OFFLINE_GRACE_SECONDS", "0")
 
 
 def run():
@@ -146,7 +148,33 @@ def run():
 
 def save(state, last_id):
     state.parent.mkdir(parents=True, exist_ok=True)
-    state.write_text(str(last_id))
+    state.write_text(json.dumps({"last_id": last_id, "pending": {}}))
+
+
+def saved_id(state):
+    return json.loads(state.read_text())["last_id"]
+
+
+@pytest.fixture
+def use_default_grace(monkeypatch):
+    """Default grace period on a fake clock: a keepalive takes 15 s, a sleep its own length."""
+    monkeypatch.delenv("NOTIFIER_OFFLINE_GRACE_SECONDS")
+    now = 1000.0
+    stream_events = spectrax_notifier.stream_events
+
+    def advance(seconds):
+        nonlocal now
+        now += seconds
+
+    def timed_events(*args):
+        for item in stream_events(*args):
+            if item is None:
+                advance(15)
+            yield item
+
+    monkeypatch.setattr(spectrax_notifier, "monotonic", lambda: now, raising=False)
+    monkeypatch.setattr(spectrax_notifier, "stream_events", timed_events)
+    monkeypatch.setattr(spectrax_notifier.time, "sleep", advance)
 
 
 # --- what gets sent -------------------------------------------------------
@@ -165,7 +193,7 @@ def test_notifies_on_detections_and_offline_only(fakes, state):
     assert len(fakes.texts) == 2
     assert fakes.texts[0].startswith("Door: person detected at 2026-12-24 ")
     assert fakes.texts[1].startswith("Door: camera offline since 2026-12-24 ")
-    assert state.read_text() == "5"  # ignored events advance the position too
+    assert saved_id(state) == 5  # ignored events advance the position too
 
 
 @pytest.mark.parametrize(
@@ -229,6 +257,96 @@ def test_cooldown_can_be_turned_off(fakes, monkeypatch):
     assert len(fakes.texts) == 2
 
 
+# --- offline grace period -------------------------------------------------
+
+
+def online(id_, **kwargs):
+    return event(id_, "stream.online", **kwargs)
+
+
+@pytest.mark.usefixtures("use_default_grace")
+def test_flap_within_the_grace_period_sends_nothing(fakes):
+    fakes.connections = [[
+        offline(1, stream_name="Door"), KEEPALIVE,
+        online(2, stream_name="Door"), *[KEEPALIVE] * 5,
+    ]]  # fmt: skip
+    run()
+    assert fakes.texts == []
+
+
+@pytest.mark.usefixtures("use_default_grace")
+def test_real_outage_sends_one_alert_after_the_grace_period(fakes):
+    fakes.connections = [[offline(1, stream_name="Door"), KEEPALIVE]]
+    run()
+    assert fakes.texts == []  # 15 s so far
+    fakes.connections = [[
+        online(2, stream_name="Garden"), *[KEEPALIVE] * 5, online(3, stream_name="Door"),
+    ]]  # fmt: skip
+    run()
+    assert len(fakes.texts) == 1
+    assert fakes.texts[0].startswith("Door: camera offline since 2026-12-24 ")
+
+
+@pytest.mark.usefixtures("use_default_grace")
+def test_spectrax_restart_sends_nothing(fakes):
+    # Down for minutes; the cameras return under new stream IDs, one of them before the other.
+    fakes.connections = [
+        [offline(1, stream_name="A"), offline(2, stream="uuid-2", stream_name="B"), KEEPALIVE],
+        *[503] * 6,
+        [
+            online(3, stream="uuid-3", stream_name="A"), KEEPALIVE,
+            online(4, stream="uuid-4", stream_name="B"), *[KEEPALIVE] * 5,
+        ],
+    ]  # fmt: skip
+    run()
+    assert fakes.texts == []
+
+
+@pytest.mark.usefixtures("use_default_grace")
+def test_camera_that_does_not_return_after_a_spectrax_restart_is_reported(fakes):
+    fakes.connections = [[offline(1, stream_name="A")], 503, [KEEPALIVE] * 5]
+    run()
+    assert len(fakes.texts) == 1
+
+
+@pytest.mark.usefixtures("use_default_grace")
+def test_notifier_restart_keeps_a_pending_alert(fakes, state):
+    fakes.connections = [[offline(1, stream_name="Door")]]
+    run()
+    assert fakes.texts == []
+    assert saved_id(state) == 1
+    fakes.connections = [[KEEPALIVE] * 5]
+    run()
+    assert [t.split(" since ")[0] for t in fakes.texts] == ["Door: camera offline"]
+    fakes.connections = [[KEEPALIVE] * 5]
+    run()
+    assert len(fakes.texts) == 1
+
+
+@pytest.mark.usefixtures("use_default_grace")
+def test_alert_is_repeated_if_stopped_before_it_was_sent(fakes):
+    fakes.connections = [[offline(1, stream_name="Door"), KEEPALIVE, KEEPALIVE]]
+    fakes.telegram_replies = [(401, {})]
+    assert "TELEGRAM_BOT_TOKEN" in run()
+    fakes.connections = [[KEEPALIVE] * 5]
+    run()
+    assert len(fakes.texts) == 2  # the failed attempt and the repeat
+
+
+@pytest.mark.usefixtures("use_default_grace")
+def test_waiting_for_telegram_does_not_use_up_the_grace_period(fakes):
+    # The camera is already back online, but that event is still queued behind the detection.
+    fakes.connections = [[
+        offline(1, stream_name="Door"),
+        event(2, stream="uuid-2", stream_name="Garden"),
+        event(3, "recording.completed", stream="uuid-2", stream_name="Garden"),
+        online(4, stream_name="Door"),
+    ]]  # fmt: skip
+    fakes.telegram_replies = [(429, {"parameters": {"retry_after": 300}})]
+    run()
+    assert [t.split(":")[0] for t in fakes.texts] == ["Garden", "Garden"]
+
+
 # --- position and reconnecting --------------------------------------------
 
 
@@ -253,7 +371,7 @@ def test_restart_resumes_from_the_state_file(fakes, state):
     fakes.connections = [[offline(8)]]
     run()
     assert fakes.resumed_from == ["7", "8"]
-    assert state.read_text() == "8"
+    assert saved_id(state) == 8
     assert [p.name for p in state.parent.iterdir()] == [state.name]  # no temp file left
 
 
@@ -269,10 +387,10 @@ def test_event_cut_off_mid_frame_is_not_handled(fakes, state):
 def test_event_is_redelivered_if_stopped_before_it_was_sent(fakes, state, saved):
     if saved is not None:
         save(state, saved)
-    fakes.connections = [[offline(7)]]
+    fakes.connections = [[event(7)]]
     fakes.telegram_replies = [(401, {"ok": False, "description": "Unauthorized"})]
     run()
-    assert state.read_text() == "6"
+    assert saved_id(state) == 6
     fakes.stream_requests.clear()
     run()
     assert fakes.resumed_from == ["6"]
@@ -324,7 +442,7 @@ def test_429_waits_for_retry_after(fakes, state, sleeps):
     run()
     assert sleeps[0] == 37
     assert len(fakes.texts) == 2
-    assert state.read_text() == "1"
+    assert saved_id(state) == 1
 
 
 def test_5xx_is_retried_until_it_works(fakes, state, sleeps):
@@ -333,7 +451,7 @@ def test_5xx_is_retried_until_it_works(fakes, state, sleeps):
     run()
     assert sleeps[:2] == [1, 2]
     assert len(fakes.texts) == 3
-    assert state.read_text() == "1"
+    assert saved_id(state) == 1
 
 
 @pytest.mark.parametrize("status", [400, 403])
@@ -342,7 +460,7 @@ def test_permanently_rejected_message_is_skipped(fakes, state, caplog, status):
     fakes.telegram_replies = [(status, {"ok": False, "description": "Bad Request: nope"})]
     run()
     assert [t[0] for t in fakes.texts] == ["A", "B"]
-    assert state.read_text() == "2"
+    assert saved_id(state) == 2
     assert "Bad Request: nope" in caplog.text
 
 
@@ -383,6 +501,7 @@ def test_missing_variables_are_all_named(monkeypatch):
         ("NOTIFIER_COOLDOWN_SECONDS", "soon"),
         ("NOTIFIER_COOLDOWN_SECONDS", "-1"),
         ("NOTIFIER_COOLDOWN_SECONDS", "nan"),
+        ("NOTIFIER_OFFLINE_GRACE_SECONDS", "-1"),
     ],
 )
 def test_invalid_values_exit_naming_the_variable(monkeypatch, name, value):
@@ -392,8 +511,10 @@ def test_invalid_values_exit_naming_the_variable(monkeypatch, name, value):
     assert "secret" not in message
 
 
-def test_corrupt_state_file_exits(fakes, state):
-    save(state, "garbage")
+@pytest.mark.parametrize("content", ["", "garbage", "[]", "{}", '{"last_id": "x", "pending": {}}'])
+def test_corrupt_state_file_exits(fakes, state, content):
+    state.parent.mkdir()
+    state.write_text(content)
     assert str(state) in run()
     assert fakes.stream_requests == []
 
