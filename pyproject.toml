@@ -8,10 +8,14 @@ version = "0.1.0"
 description = "Sends SpectraX camera events to a Telegram chat"
 readme = "README.md"
 requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
 dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "pytest-cov>=5", "ruff==0.11.6"]
+
+[project.urls]
+Repository = "https://github.com/SpectraCoreX/spectrax-notifier"
 
 [project.scripts]
 spectrax-notifier = "spectrax_notifier:main"
