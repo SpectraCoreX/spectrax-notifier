@@ -437,8 +437,8 @@ def test_fresh_detection_is_sent_once_as_a_picture_with_the_text_as_caption(fake
 
 
 @pytest.mark.usefixtures("now")
-def test_snapshot_is_fetched_after_spectrax_had_time_to_store_the_frame(fakes, monkeypatch):
-    fakes.snapshot = (200, b"\xff\xd8\xffframe before the detection")
+def test_picture_is_fetched_after_the_wait(fakes, monkeypatch):
+    fakes.snapshot = (200, b"\xff\xd8\xfffirst glimpse")
 
     def sleep(_):
         fakes.snapshot = (200, JPEG)
@@ -447,6 +447,35 @@ def test_snapshot_is_fetched_after_spectrax_had_time_to_store_the_frame(fakes, m
     fakes.connections = [[event(1)]]
     run()
     assert fakes.telegram_requests[-1][1]["photo"] == JPEG
+
+
+@pytest.mark.parametrize(("age", "wait"), [(0, 3), (1, 2), (5, 0), (-2, 3)])
+def test_picture_is_taken_3_seconds_after_the_detection(fakes, now, sleeps, age, wait):
+    now(age)
+    fakes.connections = [[event(1)]]
+    run()
+    assert fakes.methods == ["sendPhoto"]
+    assert sleeps[0] == wait
+
+
+def test_cameras_detecting_together_share_the_wait(fakes, now, monkeypatch):
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now(sum(slept))
+
+    now(0)
+    monkeypatch.setattr(spectrax_notifier.time, "sleep", sleep)
+    fakes.telegram_replies = [(429, {"parameters": {"retry_after": 1}})]
+    fakes.connections = [[event(1, stream_name="A"), event(2, stream="uuid-2", stream_name="B")]]
+    run()
+    assert [(method, text[0]) for method, text in fakes.attempts] == [
+        ("sendPhoto", "A"),
+        ("sendPhoto", "A"),
+        ("sendPhoto", "B"),
+    ]
+    assert sum(slept) <= 5  # one wait of 3 s, the retry and the reconnect
 
 
 @pytest.mark.usefixtures("now")
@@ -458,7 +487,7 @@ def test_no_snapshot_is_fetched_for_offline_or_cooled_down_events(fakes):
 
 
 @pytest.mark.parametrize(
-    ("age", "method"), [(3, "sendPhoto"), (4, "sendMessage"), (-4, "sendMessage")]
+    ("age", "method"), [(10, "sendPhoto"), (11, "sendMessage"), (-11, "sendMessage")]
 )
 def test_only_a_fresh_event_gets_a_picture(fakes, now, age, method):
     now(age)
@@ -519,10 +548,11 @@ def test_transient_errors_retry_the_same_picture_without_a_text(fakes, sleeps):
 
 
 @pytest.mark.usefixtures("now")
-def test_text_too_long_for_a_caption_is_sent_without_a_picture(fakes):
+def test_text_too_long_for_a_caption_is_sent_without_a_picture(fakes, sleeps):
     fakes.connections = [[event(1, stream_name="x" * 1024)]]
     run()
     assert fakes.methods == ["sendMessage"]
+    assert sleeps == [1]  # only the reconnect
 
 
 @pytest.mark.usefixtures("now")
@@ -530,11 +560,12 @@ def test_text_too_long_for_a_caption_is_sent_without_a_picture(fakes):
     ("value", "method"),
     [("0", "sendMessage"), ("False", "sendMessage"), ("1", "sendPhoto"), ("", "sendPhoto")],
 )
-def test_pictures_can_be_turned_off(fakes, monkeypatch, value, method):
+def test_pictures_can_be_turned_off(fakes, monkeypatch, sleeps, value, method):
     monkeypatch.setenv("NOTIFIER_SEND_PHOTOS", value)
     fakes.connections = [[event(1)]]
     run()
     assert fakes.methods == [method]
+    assert sleeps == ([2, 1] if method == "sendPhoto" else [1])  # the last is the reconnect
     assert len(fakes.snapshot_requests) == (method == "sendPhoto")
 
 
