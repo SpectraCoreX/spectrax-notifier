@@ -109,7 +109,7 @@ On the first run there is no saved position, so only events that happen from the
 
 SpectraX reports a detection every 5 seconds while something is in view, which is why detections have a cooldown.
 
-The picture is the camera's current frame, fetched about 0.1 seconds after the detection is reported. It can differ slightly from the frame that triggered the message, and may miss something that moves very fast. The message is sent as text only if the detection is more than 3 seconds old, if SpectraX does not return a picture within a few seconds, or if Telegram refuses it. Pictures are never saved to disk or logged by the notifier.
+The picture is taken about 3 seconds after the detection, because the first frame often shows only a glimpse. The message arrives after that wait, and someone who passes quickly may be gone from the picture. The message is sent as text only if the detection is more than 10 seconds old, if SpectraX does not return a picture within a few seconds, or if Telegram refuses it. Pictures are never saved to disk or logged by the notifier.
 
 SpectraX also reports a camera as offline after a single failed read. The notifier waits for the grace period and sends nothing if the camera comes back. It checks when SpectraX sends something, at least every 15 seconds, so an alert can come up to 15 seconds after the grace period ends. A waiting alert survives a restart of the notifier.
 
